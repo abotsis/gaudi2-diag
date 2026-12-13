@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gaudi2-tpc-diag"
+dynamic = ["version"]
+description = "Check every TPC core of a Gaudi2 card (factory binning, per-core timing) from Python alone"
+readme = "README.md"
+requires-python = ">=3.8"
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Hardware",
+]
+
+[project.scripts]
+gaudi2-tpc-diag = "gaudi2_tpc_diag:cli"
+
+[tool.setuptools]
+py-modules = ["gaudi2_tpc_diag"]
+
+[tool.setuptools.dynamic]
+version = { attr = "gaudi2_tpc_diag.__version__" }

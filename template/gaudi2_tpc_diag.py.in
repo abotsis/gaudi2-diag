@@ -1,0 +1,919 @@
+#!/usr/bin/env python3
+"""gaudi2_tpc_diag: check every TPC core of a Gaudi2 card, from Python alone.
+
+    gaudi2_tpc_diag.py /dev/accel/accel6        # one card (it must be idle): binning + per-core times
+    gaudi2_tpc_diag.py all                      # every Gaudi2 card, in parallel, with a summary table
+    gaudi2_tpc_diag.py all --binning            # binning only: no card lock, works while cards are busy
+    gaudi2_tpc_diag.py 0000:4e:00.0 --json r.json   # a PCI address works too (stable across reboots)
+    gaudi2_tpc_diag.py --show r.json            # print a saved result again
+
+It needs only Python 3.8+ and the habanalabs driver: no Synapse, no hl-thunk, no compiler. It reports:
+
+1. Binning: the firmware's tpc_binning_mask, i.e. which TPC slot the factory disabled. The chip's one spare
+   core (physically DCORE0 TPC 6) then serves that slot. Read from the control device, so it needs no lock.
+2. Per-core times: a small TPC program (embedded in this file, source included) runs on each core alone and
+   on all cores at once: vector FMAs (vpu), the core's local memory (vlm), HBM read, HBM write, SRAM read.
+   Each test does a fixed amount of work, about 3 ms on a healthy HL-225.
+3. Flags: each core against the reference for its slot (healthy HL-225 cards at 1650 MHz; cores differ by up
+   to ~5% by position on the die), else against the card's median core. Over 1.05x (reference) or 1.10x
+   (card median) is flagged, with whether compute or only the path to memory is slow.
+
+Exit status: 0 all checked cards healthy, 1 a core or test flagged, 2 an error, 3 a card was busy (its
+timing skipped, binning still shown).
+
+The timing run opens the card exclusively and launches work on it directly. Run it on idle cards only: if a
+launch ever failed to finish, the driver would reset the card after its command-submission timeout.
+"""
+
+import argparse
+import base64
+import ctypes
+import fcntl
+import json
+import mmap
+import os
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+__version__ = "0.1.0"
+TESTED = "driver 1.24.1, firmware 1.24.0, HL-225 (Gaudi2), Python 3.8-3.13"
+
+# ----------------------------------------------------------------------------------------------------------
+# The TPC program. KERNEL_ELF is tpc-clang's object for KERNEL_SOURCE (-x c -march=gaudi2 -O2);
+# --compile rebuilds it from the source with the installed tpc-clang instead.
+KERNEL_SOURCE = r"""@KERNEL_SOURCE@"""
+KERNEL_ELF_B64 = """@KERNEL_ELF_B64@"""
+
+# ----------------------------------------------------------------------------------------------------------
+# Driver interface (include/uapi/drm/habanalabs_accel.h, driver 1.24)
+
+
+def _iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord("d") << 8) | (0x40 + nr)
+
+
+IOCTL_INFO = _iowr(0x00, 24)  # struct hl_info_args
+IOCTL_CS = _iowr(0x02, 48)  # union hl_cs_args
+IOCTL_WAIT_CS = _iowr(0x03, 56)  # union hl_wait_cs_args
+IOCTL_MEMORY = _iowr(0x04, 40)  # union hl_mem_args
+
+INFO_HW_IP_INFO, INFO_CLK_RATE, INFO_SYNC_MANAGER, INFO_DEV_SIGNED = 0, 8, 14, 40
+MEM_OP_ALLOC, MEM_OP_FREE, MEM_OP_MAP, MEM_OP_UNMAP = 0, 1, 2, 3
+MEM_USERPTR = 0x4
+CS_CHUNK_USER_ALLOC_CB = 0x1
+CS_FLAGS_TIMESTAMP = 0x20
+WAIT_STATUS = {0: "completed", 1: "busy", 2: "timed out", 3: "aborted"}
+WAIT_FLAG_TIMESTAMP_VLD = 0x2
+
+# struct cpucp_info (include/linux/habanalabs/cpucp_if.h) inside hl_info_signed.dev_info
+SIGNED_SIZE, SIGNED_DEV_INFO = 7944, 2822
+CPUCP_FUSE_VERSION, CPUCP_CPUCP_VERSION, CPUCP_CARD_NAME, CPUCP_TPC_BINNING = 1172, 1428, 1568, 1584
+
+# ----------------------------------------------------------------------------------------------------------
+# Gaudi2 addresses (asic_reg headers; the TPC descriptor layout as Synapse 1.24's graph compiler writes it)
+CFG_BASE = 0x1000_007F_F800_0000
+TPC_COUNT = 24
+SPARE_TPC = 24  # DCORE0 TPC 6
+TPC_QUEUE_BASE = (20, 60, 96, 132)  # GAUDI2_QUEUE_ID_DCORE{d}_TPC_0_0; stream 0 of TPC t is base + 4t
+PDMA0_QUEUE = 0  # GAUDI2_QUEUE_ID_PDMA_0_0
+
+# Register offsets inside a TPC engine's block, as WREG_32 addresses them (QMAN block = engine block + 0xa000)
+TPC_DESC_REG = 0xB5DC  # Gaudi2TpcDesc: 16 tensor descriptors x 20 words, then sync object + non-tensor part
+TPC_DESC_WORDS = 375
+TPC_TENSOR_WORDS = 20
+TPC_SO_WORD = (0xBADC - TPC_DESC_REG) // 4  # sync object: message, then 32-bit address
+TPC_KERNEL_BASE_WORD = (0xBAE4 - TPC_DESC_REG) // 4
+TPC_TID_WORD = (0xBAEC - TPC_DESC_REG) // 4  # tid_base_dim_d, tid_size_dim_d pairs
+TPC_KERNEL_CONFIG_WORD = (0xBB14 - TPC_DESC_REG) // 4
+TPC_SRF_WORD = (0xBB20 - TPC_DESC_REG) // 4
+TPC_CMD_REG = 0xBD94
+TPC_EXECUTE_REG = 0xBD98
+TPC_ICACHE_BASE_LO_REG, TPC_ICACHE_BASE_HI_REG = 0xBDA0, 0xBDA4
+TPC_CMD_ICACHE_INVALIDATE_PREFETCH = 0x11  # invalidate + prefetch 64 KB from the icache base
+KERNEL_CONFIG_BASE = 1 << 1 | 32 << 8 | 6 << 16  # aso_evict_l0, read token 32, write token 6
+KERNEL_CONFIG_IRF32 = 1 << 24
+DTYPE_F32 = 7
+SO_INC1 = 0x8000_0001  # sync-object update: add 1
+
+
+def tpc_qm_base(i):
+    """Full address of TPC i's QMAN block (i = 6 * dcore + tpc)."""
+    return CFG_BASE + 0x400A000 + (i // 6) * 0x200000 + (i % 6) * 0x10000
+
+
+def tpc_fence2_addr(i):
+    """TPC i's QMAN CP_FENCE2_RDATA_0: a write releases a FENCE id 2 in stream 0."""
+    return tpc_qm_base(i) + 0x2B8
+
+
+SM0 = CFG_BASE + 0x4100000  # DCORE0 sync manager objects
+
+
+def sob_addr(s):
+    return SM0 + 4 * s
+
+
+def mon_reg(off, m):
+    return SM0 + off + 4 * m
+
+
+MON_PAY_ADDRL, MON_PAY_ADDRH, MON_PAY_DATA, MON_ARM, MON_CONFIG = 0x8000, 0xA000, 0xC000, 0xE000, 0x10000
+
+
+def tpc_name(i):
+    return f"[D{i // 6}] TPC {i % 6}" if i < TPC_COUNT else "[D0] TPC 6 (spare)"
+
+
+# ----------------------------------------------------------------------------------------------------------
+# QMAN packets (gaudi2_packets.h)
+OP_WREG_32, OP_WREG_BULK, OP_MSG_LONG, OP_FENCE, OP_LIN_DMA, OP_NOP = 0x1, 0x2, 0x3, 0x8, 0x9, 0xA
+
+
+def _ctl(op, eb=False, mb=True):
+    return (op & 0x1F) << 24 | int(eb) << 29 | int(mb) << 31
+
+
+class Program:
+    def __init__(self):
+        self.b = bytearray()
+
+    def _pair(self, a, c):
+        self.b += struct.pack("<II", a & 0xFFFFFFFF, c & 0xFFFFFFFF)
+
+    def wreg32(self, reg, val, eb=False):
+        self._pair(val, (reg & 0xFFFF) << 8 | _ctl(OP_WREG_32, eb))
+
+    def regs(self, reg, words, eb=False):
+        """Consecutive registers: WREG_32 for an unaligned head, WREG_BULK for pairs, WREG_32 for a tail."""
+        i, n = 0, len(words)
+        if reg & 7 == 4:
+            self.wreg32(reg, words[0], eb)
+            i, eb = 1, False
+        pairs = (n - i) // 2
+        if pairs:
+            at = reg + 4 * i
+            self._pair(pairs, (at & 0xFFFF) << 8 | _ctl(OP_WREG_BULK, eb))
+            self.b += struct.pack(f"<{2 * pairs}I", *words[i : i + 2 * pairs])
+            i += 2 * pairs
+            eb = False
+        while i < n:
+            self.wreg32(reg + 4 * i, words[i], eb)
+            i, eb = i + 1, False
+
+    def msg_long(self, addr, val):
+        self._pair(val, _ctl(OP_MSG_LONG))
+        self.b += struct.pack("<Q", addr)
+
+    def fence2(self):
+        """Wait until CP fence 2 >= 1, then decrement it by 1."""
+        self._pair(1 | 1 << 16 | 2 << 30, _ctl(OP_FENCE))
+
+    def lin_dma(self, src, dst, nbytes, memset=False):
+        self._pair(nbytes, _ctl(OP_LIN_DMA) | int(memset) << 4)
+        self.b += struct.pack("<QQ", src, dst)
+
+    def nop(self):
+        self._pair(0, _ctl(OP_NOP))
+
+    def arm_wait(self, mon, sob, target, fence_addr):
+        """Monitor `mon` writes 1 to `fence_addr` once SOB `sob` >= target; then wait on fence 2 for it."""
+        self.msg_long(mon_reg(MON_CONFIG, mon), (sob >> 11 & 0xF) << 16)  # sync-object id bits above the group field
+        self.msg_long(mon_reg(MON_PAY_ADDRL, mon), fence_addr & 0xFFFFFFFF)
+        self.msg_long(mon_reg(MON_PAY_ADDRH, mon), fence_addr >> 32)
+        self.msg_long(mon_reg(MON_PAY_DATA, mon), 1)
+        mask = ~(1 << (sob & 7)) & 0xFF  # 0 bits are the watched objects of the group
+        self.msg_long(mon_reg(MON_ARM, mon), (sob // 8) & 0xFF | mask << 8 | 0 << 16 | (target & 0x7FFF) << 17)
+        self.fence2()
+
+
+# ----------------------------------------------------------------------------------------------------------
+# The kernel object
+
+
+def elf_sections(elf):
+    if elf[:4] != b"\x7fELF" or elf[4] != 1 or elf[5] != 1:
+        raise ValueError("not a 32-bit little-endian ELF object")
+    shoff = struct.unpack_from("<I", elf, 0x20)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", elf, 0x2E)
+    hdr = [struct.unpack_from("<IIIIII", elf, shoff + k * shentsize) for k in range(shnum)]
+    stroff = hdr[shstrndx][4]
+    out = {}
+    for name, _, _, _, off, size in hdr:
+        nm = elf[stroff + name : elf.index(b"\0", stroff + name)].decode()
+        out[nm] = elf[off : off + size]
+    return out
+
+
+def load_kernel(args):
+    if args.kernel_elf:
+        with open(args.kernel_elf, "rb") as f:
+            elf = f.read()
+        origin, kind = args.kernel_elf, "elf"
+    elif args.compile:
+        with tempfile.TemporaryDirectory() as d:
+            src, obj = os.path.join(d, "k.c"), os.path.join(d, "k.o")
+            with open(src, "w") as f:
+                f.write(KERNEL_SOURCE)
+            subprocess.run(["tpc-clang", "-x", "c", "-march=gaudi2", "-O2", "-c", src, "-o", obj], check=True)
+            with open(obj, "rb") as f:
+                elf = f.read()
+        origin, kind = "compiled now from the embedded source", "compiled"
+    else:
+        elf = zlib.decompress(base64.b64decode(KERNEL_ELF_B64))
+        origin, kind = "embedded object", "embedded"
+    s = elf_sections(elf)
+    text = s.get(".text")
+    if not text:
+        raise ValueError("kernel object has no .text")
+    md = s.get(".tpc_metadata", b"")
+    special = bool(md[4]) if len(md) > 46 else False
+    unset_small_vlm = bool(md[46]) if len(md) > 46 else False
+    irf32 = bool(md[41]) if len(md) > 41 else True
+    return {"text": text, "small_vlm": special and not unset_small_vlm, "irf32": irf32, "origin": origin, "kind": kind}
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Device
+
+
+class DriverError(RuntimeError):
+    pass
+
+
+def _ioctl(fd, req, buf, what):
+    while True:
+        try:
+            return fcntl.ioctl(fd, req, buf)
+        except InterruptedError:
+            continue
+        except OSError as e:
+            raise DriverError(f"{what}: {os.strerror(e.errno or 0)} (errno {e.errno})") from None
+
+
+def info(fd, op, size, arg=0):
+    out = ctypes.create_string_buffer(size)
+    args = bytearray(struct.pack("<QIIII", ctypes.addressof(out), size, op, arg, 0))
+    _ioctl(fd, IOCTL_INFO, args, f"INFO op {op}")
+    return out.raw
+
+
+def read_binning(fd):
+    """The firmware's binning record (struct cpucp_info inside HL_INFO_DEV_SIGNED, driver 1.24 layout)."""
+    raw = info(fd, INFO_DEV_SIGNED, SIGNED_SIZE, 0x5A17)
+    n = struct.unpack_from("<H", raw, SIGNED_DEV_INFO - 2)[0]
+    if not CPUCP_TPC_BINNING + 8 <= n <= SIGNED_SIZE - SIGNED_DEV_INFO:
+        raise DriverError(f"firmware device record of {n} bytes: not the layout this tool knows ({TESTED})")
+    d = raw[SIGNED_DEV_INFO : SIGNED_DEV_INFO + n]
+
+    def cstr(o, size):
+        return d[o : o + size].split(b"\0")[0].decode(errors="replace")
+
+    rec = {
+        "tpc_binning_mask": struct.unpack_from("<Q", d, CPUCP_TPC_BINNING)[0],
+        "card_name": cstr(CPUCP_CARD_NAME, 16),
+        "fuse_version": cstr(CPUCP_FUSE_VERSION, 128),
+        "cpucp_version": cstr(CPUCP_CPUCP_VERSION, 128),
+    }
+    if not rec["card_name"].isprintable() or rec["tpc_binning_mask"] >> 25:
+        raise DriverError(f"firmware device record does not look like the layout this tool knows ({TESTED})")
+    return rec
+
+
+def describe_binning(mask):
+    """What the binning mask means, in the driver's terms (gaudi2_set_tpc_binning_masks)."""
+    bits = [b for b in range(64) if mask >> b & 1]
+    if not bits:
+        return [], "no TPC binned (the spare is not reported as disabled)"
+    if bits == [SPARE_TPC]:
+        return [], "no core replaced: the spare core (DCORE0 TPC 6) is the disabled one, unused"
+    subst = ["the spare core (DCORE0 TPC 6)", "[D3] TPC 5 (the card loses that slot)"]
+    out = []
+    for b in bits:
+        if b != SPARE_TPC:
+            out.append(b)
+    lines = [f"{tpc_name(b)} (TPC {b}) disabled at the factory, served by {subst[min(k, 1)]}" for k, b in enumerate(out)]
+    return out, "; ".join(lines)
+
+
+class BusyError(DriverError):
+    pass
+
+
+def sysfs(index, name):
+    try:
+        with open(f"/sys/class/accel/accel{index}/device/{name}") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def check_gaudi2(index):
+    """The device type of accel<index>, if it is a Gaudi2 (any variant); else an error."""
+    t = sysfs(index, "device_type")
+    if t is None:
+        raise DriverError(f"accel{index}: no habanalabs device by that index")
+    if not t.upper().startswith("GAUDI2"):
+        raise DriverError(f"accel{index} is a {t}: this tool knows only Gaudi2 registers")
+    return t
+
+
+class Card:
+    def __init__(self, index):
+        self.index = index
+        self.path = f"/dev/accel/accel{index}"
+        self.device_type = check_gaudi2(index)
+        self.driver = sysfs(index, "driver_ver") or "?"
+        self.pci = os.path.basename(os.path.realpath(f"/sys/class/accel/accel{index}/device"))
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as e:
+            if e.errno == 16:  # EBUSY: the driver allows one process per card
+                raise BusyError(f"{self.path} is in use by another process") from None
+            hint = " (run as root, or get read/write access to /dev/accel)" if e.errno == 13 else ""
+            raise DriverError(f"open {self.path}: {os.strerror(e.errno or 0)}{hint}") from None
+        self.maps = []  # (device VA, handle or None)
+        try:
+            hw = info(self.fd, INFO_HW_IP_INFO, 304)
+            self.sram_base, self.dram_base, self.dram_size = struct.unpack_from("<QQQ", hw, 0)
+            self.sram_size = struct.unpack_from("<I", hw, 24)[0]
+            self.module_id = struct.unpack_from("<I", hw, 36)[0]
+            self.tpc_mask = struct.unpack_from("<Q", hw, 216)[0] & ((1 << TPC_COUNT) - 1)
+            self.card_name = hw[200:216].split(b"\0")[0].decode(errors="replace")
+            if not self.tpc_mask:
+                raise DriverError(f"the driver reports no enabled TPC (driver {self.driver}; tested: {TESTED})")
+            self.clk_cur, self.clk_max = struct.unpack("<II", info(self.fd, INFO_CLK_RATE, 8))
+            self.first_sob, self.first_mon = struct.unpack_from("<II", info(self.fd, INFO_SYNC_MANAGER, 16, 0), 0)
+        except Exception:
+            os.close(self.fd)
+            raise
+
+    def describe(self):
+        return {
+            "accel": self.index, "path": self.path, "pci": self.pci, "module": self.module_id, "card": self.card_name,
+            "device_type": self.device_type, "driver": self.driver, "clock_mhz": [self.clk_cur, self.clk_max],
+            "tpc_mask": self.tpc_mask,
+        }
+
+    def close(self):
+        for va, handle in reversed(self.maps):
+            try:
+                self._mem(MEM_OP_UNMAP, struct.pack("<Q", va))
+                if handle is not None:
+                    self._mem(MEM_OP_FREE, struct.pack("<Q", handle))
+            except DriverError:
+                pass
+        os.close(self.fd)
+
+    def _mem(self, op, body, flags=0):
+        args = bytearray(body.ljust(24, b"\0") + struct.pack("<IIII", op, flags, 0, 0))
+        _ioctl(self.fd, IOCTL_MEMORY, args, f"MEMORY op {op}")
+        return struct.unpack_from("<Q", args, 0)[0]
+
+    def map_host(self, nbytes):
+        """Anonymous host memory mapped into the card's address space: (mmap, host address, device VA)."""
+        mm = mmap.mmap(-1, nbytes)
+        host = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+        va = self._mem(MEM_OP_MAP, struct.pack("<QQQ", host, 0, nbytes), MEM_USERPTR)
+        self.maps.append((va, None))
+        return mm, va
+
+    def alloc_hbm(self, nbytes):
+        handle = self._mem(MEM_OP_ALLOC, struct.pack("<QQ", nbytes, 0))
+        va = self._mem(MEM_OP_MAP, struct.pack("<QQ", 0, handle))
+        self.maps.append((va, handle))
+        return va
+
+    def submit(self, cb_va, cb_size, queue):
+        chunk = ctypes.create_string_buffer(struct.pack("<QIIII", cb_va, queue, cb_size, CS_CHUNK_USER_ALLOC_CB, 0).ljust(64, b"\0"))
+        args = bytearray(struct.pack("<QQQIIIII", 0, ctypes.addressof(chunk), 0, 0, 1, 0, CS_FLAGS_TIMESTAMP, 0).ljust(48, b"\0"))
+        _ioctl(self.fd, IOCTL_CS, args, f"CS on queue {queue}")
+        seq, status = struct.unpack_from("<QI", args, 0)
+        if status != 0:
+            raise DriverError(f"CS on queue {queue}: status {status}")
+        return seq
+
+    def wait(self, seq, timeout_s=20.0):
+        """Block until CS `seq` completes; its completion time (CLOCK_MONOTONIC ns, the driver's interrupt time)."""
+        args = bytearray(struct.pack("<QQII", seq, int(timeout_s * 1e6), 0, 0).ljust(56, b"\0"))
+        _ioctl(self.fd, IOCTL_WAIT_CS, args, f"WAIT_CS {seq}")
+        status, flags, ts = struct.unpack_from("<IIq", args, 0)
+        if status != 0:
+            raise DriverError(f"CS {seq} {WAIT_STATUS.get(status, status)}")
+        if not flags & WAIT_FLAG_TIMESTAMP_VLD:
+            raise DriverError(f"CS {seq}: no completion timestamp")
+        return ts
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Runs
+
+HOST_BYTES = 4 << 20
+OUT_OFF, CODE_OFF, CB_OFF, CB_SLOT = 0x0, 0x10000, 0x20000, 0x1000
+CODE_WINDOW = 0x10000  # the TPC prefetches 64 KB of code: all of it must be written memory
+
+
+class Bench:
+    def __init__(self, card, kernel, hbm_slab_rows, sram_slab_rows):
+        self.card, self.kernel = card, kernel
+        self.host, self.host_va = card.map_host(HOST_BYTES)
+        # sync objects / monitors: past the driver's reserved ones, a group of 8 aligned
+        s0 = (card.first_sob + 15) // 8 * 8
+        self.gate_sob = s0
+        self.done_sob = [s0 + 8 + i for i in range(TPC_COUNT)]
+        m0 = card.first_mon + 8
+        self.gate_mon = [m0 + i for i in range(TPC_COUNT)]
+        self.done_mon = [m0 + TPC_COUNT + i for i in range(TPC_COUNT)]
+        self.round = 0
+        self.cores = [i for i in range(TPC_COUNT) if card.tpc_mask >> i & 1]  # a disabled slot's queue would hang
+        # memory: code (64 KB window) and the HBM test buffer in HBM, the SRAM buffer in SRAM
+        self.hbm_rows, self.sram_rows = hbm_slab_rows, sram_slab_rows
+        self.code_va = card.alloc_hbm(CODE_WINDOW)
+        self.hbm_va = card.alloc_hbm(TPC_COUNT * hbm_slab_rows * 256)
+        sram_need = TPC_COUNT * sram_slab_rows * 256
+        self.sram_va = card.sram_base + (1 << 20)  # clear of the low end; the high end is kept clear too
+        if sram_need + (2 << 20) > card.sram_size:
+            raise DriverError(f"SRAM test needs {sram_need >> 20} MiB, the card offers {card.sram_size >> 20} MiB")
+        self.out_va = self.host_va + OUT_OFF
+        # upload the code, padded, and write every byte the tests will read (unwritten memory reads raise ECC errors)
+        text = kernel["text"]
+        self.host[CODE_OFF : CODE_OFF + CODE_WINDOW] = text + b"\0" * (CODE_WINDOW - len(text))
+        p = Program()
+        p.lin_dma(self.host_va + CODE_OFF, self.code_va, CODE_WINDOW)
+        for base, nbytes in ((self.hbm_va, TPC_COUNT * hbm_slab_rows * 256), (self.sram_va, sram_need)):
+            off = 0
+            while off < nbytes:
+                n = min(nbytes - off, 1 << 30)
+                p.lin_dma(0, base + off, n, memset=True)
+                off += n
+        self.run_cb([(PDMA0_QUEUE, p)])
+
+    def cb(self, slot, prog):
+        off = CB_OFF + slot * CB_SLOT
+        if len(prog.b) > CB_SLOT:
+            raise RuntimeError("command buffer too large")
+        self.host[off : off + len(prog.b)] = bytes(prog.b)
+        return self.host_va + off, len(prog.b)
+
+    def run_cb(self, progs):
+        """Submit (queue, Program) pairs, wait for all; completion timestamps in submission order."""
+        seqs = []
+        for k, (q, p) in enumerate(progs):
+            va, n = self.cb(TPC_COUNT + 2 + k, p)
+            seqs.append(self.card.submit(va, n, q))
+        return [self.card.wait(s) for s in seqs]
+
+    def descriptor(self, i, mode, iters, rows, slab, buf_va, buf_rows):
+        d = [0] * TPC_DESC_WORDS
+
+        def tensor(t, base, sizes):
+            w = [0] * TPC_TENSOR_WORDS
+            last = max([k for k, s in enumerate(sizes) if s > 1] or [0])
+            w[0], w[1], w[2] = base & 0xFFFFFFFF, base >> 32, 0
+            w[3] = DTYPE_F32 | 0x1F << 8 | max(1, min(last, len(sizes) - 1)) << 16
+            stride = 1
+            for k in range(5):
+                w[4 + 2 * k] = sizes[k] if k < len(sizes) else 1
+                w[5 + 2 * k] = stride if k < len(sizes) else 0
+                if k < len(sizes):
+                    stride *= sizes[k]
+                w[15 + k] = 0x10000
+            d[t * TPC_TENSOR_WORDS : (t + 1) * TPC_TENSOR_WORDS] = w
+
+        tensor(0, buf_va, [64, buf_rows])
+        tensor(1, self.out_va, [64, TPC_COUNT])
+        d[TPC_SO_WORD], d[TPC_SO_WORD + 1] = SO_INC1, sob_addr(self.done_sob[i]) & 0xFFFFFFFF
+        d[TPC_KERNEL_BASE_WORD], d[TPC_KERNEL_BASE_WORD + 1] = self.code_va & 0xFFFFFFFF, self.code_va >> 32
+        for dim in range(5):
+            d[TPC_TID_WORD + 2 * dim] = i if dim == 0 else 0
+            d[TPC_TID_WORD + 2 * dim + 1] = 1
+        srf = [mode, iters, rows, slab]
+        d[TPC_KERNEL_CONFIG_WORD] = KERNEL_CONFIG_BASE | int(self.kernel["small_vlm"]) | len(srf) << 2 | (KERNEL_CONFIG_IRF32 if self.kernel["irf32"] else 0)
+        d[TPC_SRF_WORD : TPC_SRF_WORD + len(srf)] = srf
+        return d
+
+    def launch(self, tpcs, mode, iters, rows=0, slab=0, where="hbm"):
+        """Run the kernel on `tpcs` at once; per-TPC microseconds from the common start."""
+        buf_va, buf_rows = (self.hbm_va, TPC_COUNT * self.hbm_rows) if where == "hbm" else (self.sram_va, TPC_COUNT * self.sram_rows)
+        self.round += 1
+        # reset the gate
+        g = Program()
+        g.msg_long(sob_addr(self.gate_sob), 0)
+        for i in tpcs:
+            g.msg_long(sob_addr(self.done_sob[i]), 0)
+        self.run_cb([(PDMA0_QUEUE, g)])
+        seqs = []
+        for i in tpcs:
+            p = Program()
+            # engine barriers: nothing changes under a kernel still running on this core
+            p.wreg32(TPC_ICACHE_BASE_LO_REG, self.code_va & 0xFFFFFFFF, eb=True)
+            p.wreg32(TPC_ICACHE_BASE_HI_REG, self.code_va >> 32)
+            p.wreg32(TPC_CMD_REG, TPC_CMD_ICACHE_INVALIDATE_PREFETCH, eb=True)
+            p.regs(TPC_DESC_REG, self.descriptor(i, mode, iters, rows, slab, buf_va, buf_rows), eb=True)
+            p.arm_wait(self.gate_mon[i], self.gate_sob, 1, tpc_fence2_addr(i))  # start together
+            p.wreg32(TPC_EXECUTE_REG, 1)
+            p.arm_wait(self.done_mon[i], self.done_sob[i], 1, tpc_fence2_addr(i))  # the kernel's end
+            p.nop()
+            va, n = self.cb(i, p)
+            seqs.append((i, self.card.submit(va, n, TPC_QUEUE_BASE[i // 6] + 4 * (i % 6))))
+        go = Program()
+        go.msg_long(sob_addr(self.gate_sob), SO_INC1)
+        va, n = self.cb(TPC_COUNT, go)
+        t0 = self.card.wait(self.card.submit(va, n, PDMA0_QUEUE))
+        return {i: (self.card.wait(s) - t0) / 1000.0 for i, s in seqs}
+
+
+TESTS = {
+    # name: (mode, buffer, iterations, what one iteration does); about 3 ms a run on a healthy HL-225
+    "vpu": (0, "hbm", 450000, "8 vector FMAs in registers"),
+    "vlm": (1, "hbm", 300000, "2 loads, 2 FMAs, 2 stores in the core's local memory"),
+    "hbm_read": (2, "hbm", 17, "a pass reading the core's 16 MiB slab of HBM"),
+    "hbm_write": (3, "hbm", 18, "a pass writing the core's 16 MiB slab of HBM"),
+    "sram_read": (2, "sram", 1260, "a pass reading the core's 256 KiB slab of SRAM"),
+}
+HBM_SPEC_GBS = 2450  # Gaudi2 HBM2E peak
+
+# Reference: per-slot median times (us) of the five cards whose spare is unused, on one HL-225 host
+# (2026-12-13, 1650 MHz, default settings). Healthy cores differ by slot (up to ~5% on memory tests).
+REFERENCE = @REFERENCE@
+
+
+def run_tests(bench, tests, repeats, scale, log):
+    """Every test on each core alone, then on all cores at once: {test: result} with per-core medians in us."""
+    cores = bench.cores
+    results = {}
+    for name in tests:
+        mode, where, iters, what = TESTS[name]
+        iters = max(1, round(iters * scale))
+        rows = bench.hbm_rows if where == "hbm" else bench.sram_rows
+        solo = {}
+        for i in cores:
+            solo[i] = statistics.median([bench.launch([i], mode, iters, rows, rows, where)[i] for _ in range(repeats)])
+        runs = [bench.launch(cores, mode, iters, rows, rows, where) for _ in range(repeats)]
+        together = {i: statistics.median([r[i] for r in runs]) for i in cores}
+        nbytes = rows * 256 * iters if mode >= 2 else 0
+        results[name] = {"what": what, "mode": mode, "buffer": where, "iterations": iters, "bytes_per_core": nbytes, "solo_us": solo, "all_us": together}
+        log(f"{name:9}: {iters} x {what}: median core {statistics.median(solo.values()):.0f} us alone, {statistics.median(together.values()):.0f} us with all")
+    return results
+
+
+DEFAULT_SETTINGS = {"repeats": 3, "scale": 1.0, "hbm_mib": 16, "sram_kib": 256, "kernel": "embedded"}
+
+
+def reference_for(doc, no_reference=False):
+    """The reference applies to the product, clock and settings it was measured with."""
+    ref = REFERENCE
+    st = {**DEFAULT_SETTINGS, **doc.get("settings", {})}
+    if not ref or no_reference or st["scale"] != 1 or st["kernel"] != "embedded" or st["hbm_mib"] != 16 or st["sram_kib"] != 256:
+        return None
+    if doc.get("card") != ref["card"] or doc.get("clock_mhz", [0])[0] != ref["clock_mhz"]:
+        return None
+    return ref
+
+
+def report(doc, flag=None, no_reference=False):
+    """The text report of a result document: (lines, flags {slot: [...]}, card-level verdicts {test: ok|off})."""
+    lines = []
+    clk = doc.get("clock_mhz", [0, 0])
+    lines.append(f"card {doc.get('path', '?')}  PCI {doc.get('pci', '?')}  module {doc.get('module', '?')}  {doc.get('card', '')} ({doc.get('device_type', '?')})  "
+                 f"clock {clk[0]}/{clk[1]} MHz  driver {doc.get('driver', '?')}")
+    replaced = []
+    b = doc.get("binning")
+    if b:
+        replaced, text = describe_binning(b["tpc_binning_mask"])
+        lines.append(f"binning mask 0x{b['tpc_binning_mask']:x}  (fuse {b['fuse_version']})")
+        lines.append(f"  -> {text}")
+    else:
+        lines.append(f"binning: not available ({doc.get('binning_error', 'not read')})")
+    if "tpc_mask" in doc:
+        lines.append(f"driver TPC mask 0x{doc['tpc_mask']:x} ({bin(doc['tpc_mask']).count('1')} cores enabled)")
+    tests = doc.get("tests") or {}
+    if not tests:
+        return lines, {}, {}
+    results = {n: {**r, "solo_us": {int(k): v for k, v in r["solo_us"].items()}, "all_us": {int(k): v for k, v in r["all_us"].items()}} for n, r in tests.items()}
+    ref = reference_for(doc, no_reference)
+    if flag is None:
+        flag = 1.05 if ref else 1.10  # healthy cores: within 1.02 of their slot's reference, 0.94-1.06 of the card median
+    names = list(results)
+    cores = sorted(next(iter(results.values()))["solo_us"])
+
+    def base(n, kind, i):
+        """What a core's time is compared with: its slot's reference, else the card's median core."""
+        if ref and n in ref["tests"]:
+            return ref["tests"][n][kind][i]
+        return statistics.median(results[n][kind + "_us"].values())
+
+    lines.append("")
+    lines.append("Each core's time in us; x = ratio to " + (f"the healthy reference for that slot ({ref['source']})" if ref else "this card's median core") + ".")
+    lines.append("solo = the core runs alone; all = every core runs the same test at once.")
+    lines.append(f"{'slot':4} {'core':12}" + "".join(f" {n + ' solo':>14} {n + ' all':>14}" for n in names))
+    flags = {}
+    for i in cores:
+        row = f"{i:4} {tpc_name(i):12}"
+        for n in names:
+            for kind in ("solo", "all"):
+                v = results[n][kind + "_us"][i]
+                x = v / base(n, kind, i)
+                row += f" {v:8.0f} {x:4.2f}x"
+                if x > flag:
+                    flags.setdefault(i, []).append(f"{n} {kind} {x:.2f}x")
+        if i in replaced:
+            row += "  <- spare core"
+        lines.append(row)
+    lines.append("")
+    lines.append("Card level:")
+    verdict = {}
+    for n in names:
+        r = results[n]
+        ms = statistics.median(r["solo_us"].values())
+        ma = statistics.median(r["all_us"].values())
+        txt = f"  {n:9} median core {ms:7.0f} us alone, {ma:7.0f} us with all"
+        if r["bytes_per_core"]:
+            gs = r["bytes_per_core"] / (ms * 1e3)
+            ga = sum(r["bytes_per_core"] / (v * 1e3) for v in r["all_us"].values())
+            txt += f"; {gs:.0f} GB/s per core alone, {ga:.0f} GB/s all cores together"
+            if r["buffer"] == "hbm":
+                txt += f" ({100 * ga / HBM_SPEC_GBS:.0f}% of the {HBM_SPEC_GBS} GB/s HBM spec)"
+        elif clk[0]:
+            txt += f"; {ms * clk[0] / r['iterations']:.2f} clock cycles per loop iteration"
+        if ref and n in ref["tests"]:
+            rs = statistics.median(ref["tests"][n]["solo"])
+            ra = statistics.median(ref["tests"][n]["all"])
+            ok = 0.97 <= ms / rs <= 1.03 and 0.97 <= ma / ra <= 1.03
+            verdict[n] = "ok" if ok else "off"
+            txt += f"  [reference {rs:.0f}/{ra:.0f} us: " + ("OK" if ok else f"OFF {max(ms / rs, ma / ra):.2f}x") + "]"
+        lines.append(txt)
+    lines.append("")
+    if flags:
+        for i, f in sorted(flags.items()):
+            comp = any(k.startswith(("vpu", "vlm")) for k in f)
+            what = "compute or local memory slow" if comp else "slow path to memory, compute normal"
+            sp = " (the spare core)" if i in replaced else ""
+            lines.append(f"FLAG {tpc_name(i)}{sp}: " + ", ".join(f) + f" -> {what}")
+    else:
+        lines.append(f"No core over {flag:.2f}x in any test.")
+    off = [n for n, v in verdict.items() if v == "off"]
+    if off:
+        lines.append("Card level off the reference (>3%): " + ", ".join(off) + ". Check the clock, power and temperature.")
+    return lines, flags, verdict
+
+
+def summarize(doc):
+    """One line per card for the multi-card table."""
+    b = doc.get("binning")
+    if b:
+        replaced, _ = describe_binning(b["tpc_binning_mask"])
+        spare = ", ".join(tpc_name(i) for i in replaced) if replaced else "unused"
+    else:
+        spare = "?"
+    status = doc.get("status", "?")
+    if status == "flagged":
+        parts = [f"{tpc_name(int(i))}: " + ", ".join(f) for i, f in sorted(doc.get("flags", {}).items(), key=lambda kv: int(kv[0]))]
+        off = [n for n, v in doc.get("reference_verdict", {}).items() if v == "off"]
+        if off:
+            parts.append("card level off the reference: " + ", ".join(off))
+        result = "FLAG " + "; ".join(parts)
+    elif status == "ok":
+        result = "ok"
+    else:
+        result = doc.get("error", status)
+    return f"{doc.get('accel', '?'):>5}  {doc.get('pci', '?'):13} {str(doc.get('module', '?')):>6}  {spare:14} {result}"
+
+
+def finish(doc, args):
+    """Report a measured or loaded document; fills in flags, verdicts and status."""
+    lines, flags, verdict = report(doc, args.flag, args.no_reference)
+    if doc.get("tests"):
+        doc["flags"] = {str(i): f for i, f in flags.items()}
+        doc["reference_verdict"] = verdict
+        doc["status"] = "flagged" if flags or "off" in verdict.values() else "ok"
+    return lines
+
+
+def measure(index, args, log):
+    """The full check of one card: its result document."""
+    kernel = load_kernel(args)
+    card = Card(index)
+    try:
+        doc = {"tool": "gaudi2_tpc_diag", "version": __version__, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **card.describe()}
+        doc["settings"] = {"repeats": args.repeats, "scale": args.scale, "hbm_mib": args.hbm_mib, "sram_kib": args.sram_kib, "kernel": kernel["kind"]}
+        try:
+            doc["binning"] = read_binning(card.fd)
+        except DriverError as e:
+            doc["binning"], doc["binning_error"] = None, str(e)
+        log(f"accel{index}: kernel {len(kernel['text'])} B ({kernel['origin']})")
+        bench = Bench(card, kernel, args.hbm_mib << 20 >> 8, args.sram_kib << 10 >> 8)
+        t0 = time.time()
+        results = run_tests(bench, args.tests, args.repeats, args.scale, lambda m: log(f"accel{index}: {m}"))
+        doc["test_seconds"] = round(time.time() - t0, 2)
+        doc["tests"] = {n: {**r, "solo_us": {str(i): v for i, v in r["solo_us"].items()}, "all_us": {str(i): v for i, v in r["all_us"].items()}} for n, r in results.items()}
+    finally:
+        card.close()
+    return doc
+
+
+def binning_only(index):
+    """Binning through the control device (no card lock): a result document without tests."""
+    dtype = check_gaudi2(index)
+    pci = os.path.basename(os.path.realpath(f"/sys/class/accel/accel{index}/device"))
+    want = sysfs(index, "module_id")
+    doc = {"tool": "gaudi2_tpc_diag", "version": __version__, "accel": index, "path": f"/dev/accel/accel{index}", "pci": pci,
+           "device_type": dtype, "driver": sysfs(index, "driver_ver") or "?"}
+    # control device N belongs to accel N; the module id confirms it (else search the others)
+    names = sorted((f for f in os.listdir("/dev/accel") if f.startswith("accel_controlD")), key=lambda f: f != f"accel_controlD{index}")
+    for name in names:
+        try:
+            fd = os.open(f"/dev/accel/{name}", os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            hw = info(fd, INFO_HW_IP_INFO, 304)
+            module = struct.unpack_from("<I", hw, 36)[0]
+            if want is not None and str(module) != want:
+                continue
+            doc["module"] = module
+            doc["card"] = hw[200:216].split(b"\0")[0].decode(errors="replace")
+            doc["tpc_mask"] = struct.unpack_from("<Q", hw, 216)[0] & ((1 << TPC_COUNT) - 1)
+            try:
+                doc["binning"] = read_binning(fd)
+            except DriverError as e:
+                doc["binning"], doc["binning_error"] = None, str(e)
+            return doc
+        finally:
+            os.close(fd)
+    doc["binning"], doc["binning_error"] = None, "no control device answered for this card"
+    return doc
+
+
+def resolve(specs):
+    """accel indices for the arguments: all, N, accelN, /dev/accel/accelN or a PCI address."""
+    present = sorted(int(f[5:]) for f in os.listdir("/sys/class/accel") if f.startswith("accel") and f[5:].isdigit()) if os.path.isdir("/sys/class/accel") else []
+    out = []
+    for spec in specs:
+        if spec == "all":
+            out += [i for i in present if (sysfs(i, "device_type") or "").upper().startswith("GAUDI2")]
+            continue
+        tail = spec.rsplit("accel", 1)[-1]
+        if tail.isdigit():
+            out.append(int(tail))
+            continue
+        pci = [i for i in present if os.path.basename(os.path.realpath(f"/sys/class/accel/accel{i}/device")).endswith(spec.lower())]
+        if len(pci) != 1:
+            raise DriverError(f"{spec}: not a card (want all, N, /dev/accel/accelN or a PCI address like 0000:4e:00.0)")
+        out += pci
+    seen = set()
+    return [i for i in out if not (i in seen or seen.add(i))]
+
+
+def child_args(args):
+    a = ["--tests", ",".join(args.tests), "--repeats", str(args.repeats), "--scale", str(args.scale), "--hbm-mib", str(args.hbm_mib), "--sram-kib", str(args.sram_kib)]
+    if args.flag is not None:
+        a += ["--flag", str(args.flag)]
+    if args.no_reference:
+        a.append("--no-reference")
+    if args.compile:
+        a.append("--compile")
+    if args.kernel_elf:
+        a += ["--kernel-elf", os.path.abspath(args.kernel_elf)]
+    return a
+
+
+def run_many(indices, args, log):
+    """Each card in its own process (parallel up to --jobs); full reports with --verbose, then a table."""
+    out_dir = args.out_dir or tempfile.mkdtemp(prefix="gaudi2_tpc_diag.")
+    os.makedirs(out_dir, exist_ok=True)
+    jobs = args.jobs or len(indices)
+    pending, running, docs = list(indices), {}, {}
+    while pending or running:
+        while pending and len(running) < jobs:
+            i = pending.pop(0)
+            js, txt, err = (os.path.join(out_dir, f"accel{i}.{ext}") for ext in ("json", "txt", "log"))
+            cmd = [sys.executable, os.path.abspath(__file__), str(i), "--json", js] + child_args(args)
+            with open(txt, "w") as o, open(err, "w") as e:
+                running[i] = subprocess.Popen(cmd, stdout=o, stderr=e)
+            log(f"accel{i}: started")
+        time.sleep(0.2)
+        for i, p in list(running.items()):
+            rc = p.poll()
+            if rc is None:
+                continue
+            del running[i]
+            js, err = os.path.join(out_dir, f"accel{i}.json"), os.path.join(out_dir, f"accel{i}.log")
+            if rc in (0, 1) and os.path.exists(js):
+                with open(js) as f:
+                    docs[i] = json.load(f)
+            elif rc == 3:
+                docs[i] = binning_only(i)
+                docs[i]["status"], docs[i]["error"] = "busy", "busy: in use by another process, timing skipped"
+            else:
+                with open(err) as f:
+                    tail = [ln for ln in f.read().splitlines() if ln.strip()][-1:] or [f"exit status {rc}"]
+                docs[i] = {"accel": i, "pci": os.path.basename(os.path.realpath(f"/sys/class/accel/accel{i}/device")), "status": "error", "error": "error: " + tail[0]}
+            log(f"accel{i}: {docs[i].get('status')}")
+    if args.verbose:
+        for i in indices:
+            if docs[i].get("tests"):
+                print("\n".join(finish(docs[i], args)))
+                print()
+    print(f"{'accel':>5}  {'PCI':13} {'module':>6}  {'spare serves':14} result")
+    for i in indices:
+        print(summarize(docs[i]))
+    print(f"\nfull reports and JSON: {out_dir}")
+    st = [docs[i].get("status") for i in indices]
+    return 2 if "error" in st else 1 if "flagged" in st else 3 if "busy" in st else 0
+
+
+def show(path, args):
+    with open(path) as f:
+        doc = json.load(f)
+    print("\n".join(finish(doc, args)))
+    return {"ok": 0, "flagged": 1}.get(doc.get("status", ""), 0)
+
+
+def main(argv=None):
+    doc = __doc__ or ""
+    ap = argparse.ArgumentParser(prog="gaudi2_tpc_diag", description=doc.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=doc.split("\n", 1)[-1])
+    ap.add_argument("devices", nargs="*", help="all, N, /dev/accel/accelN or a PCI address (several allowed)")
+    ap.add_argument("--binning", action="store_true", help="only read the factory binning (no card lock, works while cards are busy)")
+    ap.add_argument("--show", metavar="JSON", help="print the report of a saved result")
+    ap.add_argument("--json", help="one card: write every number to this file")
+    ap.add_argument("--out-dir", help="several cards: keep each card's report and JSON here (default: a new temporary directory)")
+    ap.add_argument("--jobs", type=int, help="several cards: how many to test at once (default: all)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="several cards: print each card's full report before the table")
+    ap.add_argument("--tests", default=",".join(TESTS), help="comma list of: " + ", ".join(TESTS))
+    ap.add_argument("--repeats", type=int, default=DEFAULT_SETTINGS["repeats"], help="runs per measurement, the median is kept (3)")
+    ap.add_argument("--scale", type=float, default=DEFAULT_SETTINGS["scale"], help="multiply every test's work (the reference needs 1)")
+    ap.add_argument("--hbm-mib", type=int, default=DEFAULT_SETTINGS["hbm_mib"], help="HBM slab per core, MiB (16)")
+    ap.add_argument("--sram-kib", type=int, default=DEFAULT_SETTINGS["sram_kib"], help="SRAM slab per core, KiB (256)")
+    ap.add_argument("--flag", type=float, help="flag a core this much slower than its comparison (default 1.05 against the reference, 1.10 against the card median)")
+    ap.add_argument("--no-reference", action="store_true", help="compare with the card's median core, not the reference")
+    ap.add_argument("--compile", action="store_true", help="rebuild the TPC program from the embedded source with tpc-clang")
+    ap.add_argument("--kernel-elf", help="use this TPC object instead of the embedded one")
+    ap.add_argument("--print-kernel", action="store_true", help="print the embedded TPC-C source and exit")
+    ap.add_argument("--version", action="version", version=f"gaudi2_tpc_diag {__version__} (tested: {TESTED})")
+    args = ap.parse_args(argv)
+    if args.print_kernel:
+        print(KERNEL_SOURCE)
+        return 0
+    if args.show:
+        return show(args.show, args)
+    if not args.devices:
+        ap.error("name a card (all, N, /dev/accel/accelN or a PCI address), or --show a saved result")
+    args.tests = [t.strip() for t in args.tests.split(",") if t.strip()]
+    for t in args.tests:
+        if t not in TESTS:
+            ap.error(f"unknown test {t}")
+    log = lambda m: print(m, file=sys.stderr, flush=True)  # noqa: E731
+    indices = resolve(args.devices)
+    if not indices:
+        raise DriverError("no Gaudi2 card found (is the habanalabs driver loaded?)")
+
+    if args.binning:
+        for i in indices:
+            d = binning_only(i)
+            b = d.get("binning")
+            text = describe_binning(b["tpc_binning_mask"])[1] if b else f"binning not available ({d.get('binning_error')})"
+            mask = f"0x{b['tpc_binning_mask']:x}" if b else "?"
+            print(f"accel{i}  PCI {d['pci']}  module {d.get('module', '?')}  {d.get('card', '')}  binning mask {mask}")
+            print(f"  -> {text}")
+            if args.json and len(indices) == 1:
+                with open(args.json, "w") as f:
+                    json.dump(d, f, indent=1)
+        return 0
+
+    if len(indices) > 1:
+        return run_many(indices, args, log)
+
+    i = indices[0]
+    try:
+        doc = measure(i, args, log)
+    except BusyError as e:
+        log(f"{e}: timing skipped, binning only")
+        doc = binning_only(i)
+        print("\n".join(finish(doc, args)))
+        print(f"\nTiming skipped: {e}.")
+        return 3
+    lines = finish(doc, args)
+    print("\n".join(lines))
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump(doc, f, indent=1)
+    return 1 if doc["status"] == "flagged" else 0
+
+
+def cli():
+    try:
+        sys.exit(main())
+    except DriverError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    cli()
